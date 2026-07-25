@@ -231,12 +231,17 @@ func TestInternalEmit(t *testing.T) {
 		t.Fatalf("valid emit: created=%v seq=%d, want created=true seq>0", first.Created, first.Seq)
 	}
 	var second struct {
-		Seq     int64 `json:"seq"`
-		Created bool  `json:"created"`
+		Seq     int64  `json:"seq"`
+		ID      string `json:"id"`
+		Created bool   `json:"created"`
 	}
 	decode(t, emit(emitSecret, `{"user":"`+h.user+`","service":"icaly","title":"Reminder dup","dedupe":"k1"}`), &second)
 	if second.Created || second.Seq != first.Seq {
 		t.Fatalf("dedupe replay: created=%v seq=%d, want created=false seq=%d", second.Created, second.Seq, first.Seq)
+	}
+	// The deduped replay must echo the original notification's id, not an empty string.
+	if second.ID != first.ID || second.ID == "" {
+		t.Fatalf("dedupe replay: id=%q, want the original id %q", second.ID, first.ID)
 	}
 }
 
