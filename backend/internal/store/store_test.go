@@ -18,19 +18,6 @@ func openTest(t *testing.T) *Store {
 	return st
 }
 
-// emit is a small helper for the tests that only care that a fresh row was created.
-func emit(t *testing.T, st *Store, user, title string) Notification {
-	t.Helper()
-	n, created, err := st.Emit(Notification{User: user, Service: "test", Title: title, Level: "info"})
-	if err != nil {
-		t.Fatalf("emit %q: %v", title, err)
-	}
-	if !created {
-		t.Fatalf("emit %q: expected a new row", title)
-	}
-	return n
-}
-
 func TestEmitListAndUnread(t *testing.T) {
 	st := openTest(t)
 	n, created, err := st.Emit(Notification{User: "alice", Service: "icaly", Title: "Hi", Level: "info"})
@@ -83,6 +70,10 @@ func TestEmitDedupeAndOnChange(t *testing.T) {
 	}
 	if again.Seq != first.Seq {
 		t.Fatalf("dedupe should return the existing seq %d, got %d", first.Seq, again.Seq)
+	}
+	// A deduped emit must report the ORIGINAL row's identity, not an empty id.
+	if again.ID == "" || again.ID != first.ID {
+		t.Fatalf("dedupe should return the existing id %q, got %q", first.ID, again.ID)
 	}
 	// The same dedupe key under a different user IS a distinct notification.
 	if _, created3, err := st.Emit(Notification{User: "bob", Title: "Reminder", Level: "info", Dedupe: "evt-1"}); err != nil || !created3 {
@@ -231,28 +222,72 @@ func TestCompactSparesUnread(t *testing.T) {
 	}
 }
 
-// TestListReadsUnderWriteLock deterministically proves List is atomic: it acquires the same write
-// lock every mutation takes, so it cannot interleave with a writer. While the lock is held by a
-// (simulated) in-flight write, a List call must block; once released, it completes.
-func TestListReadsUnderWriteLock(t *testing.T) {
+// TestListPageUnreadAtomic asserts List returns the page and the unread count from ONE consistent
+// snapshot. With every row unread and the total kept within a single page, the page length must
+// always equal the unread count; a non-atomic List (page and count read in separate snapshots)
+// would let a concurrently emitted row inflate the count past the page. Run with -race.
+//
+// The writer never touches t and is always joined before any assertion, so a regression fails
+// cleanly (a diagnostic, not a "log after test completed" panic).
+func TestListPageUnreadAtomic(t *testing.T) {
 	st := openTest(t)
-	emit(t, st, "alice", "seed")
+	const total = 40 // stays within the default 50-row page, so the page always holds every row
 
-	st.mu.Lock()
+	emitErr := make(chan error, 1)
+	stop := make(chan struct{})
 	done := make(chan struct{})
 	go func() {
-		_, _, _ = st.List("alice", 50)
-		close(done)
+		defer close(done)
+		for i := 0; i < total; i++ {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			if _, _, err := st.Emit(Notification{User: "alice", Title: "x", Level: "info"}); err != nil {
+				emitErr <- err
+				return
+			}
+		}
 	}()
-	select {
-	case <-done:
-		st.mu.Unlock()
-		t.Fatal("List returned while the write lock was held — its read is not atomic")
-	case <-time.After(50 * time.Millisecond):
-		// Correctly blocked on the lock.
+
+	// Read continuously until the writer completes or a snapshot is internally inconsistent.
+	var failure string
+loop:
+	for {
+		list, unread, err := st.List("alice", 0)
+		switch {
+		case err != nil:
+			failure = fmt.Sprintf("list: %v", err)
+			break loop
+		case len(list) != unread:
+			failure = fmt.Sprintf("non-atomic List: page=%d but unread=%d (read from different snapshots)", len(list), unread)
+			break loop
+		}
+		select {
+		case <-done:
+			break loop
+		default:
+		}
 	}
-	st.mu.Unlock()
-	<-done // now it can complete
+
+	close(stop) // ask the writer to stop early (no-op if it already finished)
+	<-done      // join before asserting, so nothing runs against the store after cleanup
+
+	if failure == "" {
+		select {
+		case err := <-emitErr:
+			failure = fmt.Sprintf("emit: %v", err)
+		default:
+		}
+	}
+	if failure != "" {
+		t.Fatal(failure)
+	}
+	// Writer finished cleanly and every snapshot was consistent: confirm the full count landed.
+	if _, unread, err := st.List("alice", 0); err != nil || unread != total {
+		t.Fatalf("final unread=%d err=%v, want %d", unread, err, total)
+	}
 }
 
 // TestListSnapshotUnderConcurrentWrites is the behavioural proof (run under -race): while writers

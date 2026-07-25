@@ -125,9 +125,13 @@ func (s *Store) Emit(n Notification) (Notification, bool, error) {
 
 	if n.Dedupe != "" {
 		var seq int64
-		switch err := s.db.QueryRow(`SELECT seq FROM notifications WHERE user=? AND dedupe=? LIMIT 1`, n.User, n.Dedupe).Scan(&seq); err {
+		var id string
+		switch err := s.db.QueryRow(`SELECT seq,id FROM notifications WHERE user=? AND dedupe=? LIMIT 1`, n.User, n.Dedupe).Scan(&seq, &id); err {
 		case nil:
+			// Return the stored row's identity (seq+id), not just its seq — a deduped emit must
+			// report the same (seq, id) as the original, never an empty id.
 			n.Seq = seq
+			n.ID = id
 			return n, false, nil
 		case sql.ErrNoRows:
 			// fall through to insert
@@ -154,41 +158,56 @@ func (s *Store) Emit(n Notification) (Notification, bool, error) {
 	return n, true, nil
 }
 
-// List returns the caller's most recent notifications (newest first, capped at limit) and the
-// count of unread ones.
-func (s *Store) List(user string, limit int) ([]Notification, int, error) {
-	if limit <= 0 || limit > 200 {
-		limit = 50
-	}
-	// Hold the write lock so the rows and the unread count are read as one snapshot: otherwise a
-	// concurrent Emit or MarkRead committing between the two queries would return a list and an
-	// unread count that disagree (an observable torn read).
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	rows, err := s.db.Query(
-		`SELECT seq,id,service,title,body,url,icon,level,created,read_at FROM notifications WHERE user=? ORDER BY seq DESC LIMIT ?`,
-		user, limit,
-	)
-	if err != nil {
-		return nil, 0, err
-	}
+// listColumns is the standard projection for a Notification row, shared by every list query so
+// the scan order in scanNotifications stays in lock-step with the SELECT.
+const listColumns = `seq,id,service,title,body,url,icon,level,created,read_at`
+
+// scanNotifications reads a full result set of listColumns into Notifications and closes rows.
+func scanNotifications(rows *sql.Rows) ([]Notification, error) {
 	defer rows.Close()
 	var out []Notification
 	for rows.Next() {
 		var n Notification
 		var created, readAt int64
 		if err := rows.Scan(&n.Seq, &n.ID, &n.Service, &n.Title, &n.Body, &n.URL, &n.Icon, &n.Level, &created, &readAt); err != nil {
-			return nil, 0, err
+			return nil, err
 		}
 		n.Created = time.Unix(created, 0)
 		n.Read = readAt != 0
 		out = append(out, n)
 	}
-	if err := rows.Err(); err != nil {
+	return out, rows.Err()
+}
+
+// List returns the caller's most recent notifications (newest first, capped at limit) and the
+// count of unread ones. The page and the unread count are read inside one transaction so the pair
+// is always a single consistent snapshot: a notification committed concurrently can never appear
+// in the count without appearing in the page (no observable intermediate state).
+func (s *Store) List(user string, limit int) ([]Notification, int, error) {
+	if limit <= 0 || limit > 200 {
+		limit = 50
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return nil, 0, err
+	}
+	defer tx.Rollback() // no-op once Commit succeeds; releases the read snapshot on any error path
+	rows, err := tx.Query(
+		`SELECT `+listColumns+` FROM notifications WHERE user=? ORDER BY seq DESC LIMIT ?`,
+		user, limit,
+	)
+	if err != nil {
+		return nil, 0, err
+	}
+	out, err := scanNotifications(rows)
+	if err != nil {
 		return nil, 0, err
 	}
 	var unread int
-	if err := s.db.QueryRow(`SELECT COUNT(*) FROM notifications WHERE user=? AND read_at=0`, user).Scan(&unread); err != nil {
+	if err := tx.QueryRow(`SELECT COUNT(*) FROM notifications WHERE user=? AND read_at=0`, user).Scan(&unread); err != nil {
+		return nil, 0, err
+	}
+	if err := tx.Commit(); err != nil {
 		return nil, 0, err
 	}
 	return out, unread, nil
@@ -242,25 +261,13 @@ func (s *Store) MaxSeq(user string) (int64, error) {
 // first — the Last-Event-ID replay for a reconnecting SSE client.
 func (s *Store) ChangesSince(user string, seq int64) ([]Notification, error) {
 	rows, err := s.db.Query(
-		`SELECT seq,id,service,title,body,url,icon,level,created,read_at FROM notifications WHERE user=? AND seq>? ORDER BY seq ASC LIMIT 200`,
+		`SELECT `+listColumns+` FROM notifications WHERE user=? AND seq>? ORDER BY seq ASC LIMIT 200`,
 		user, seq,
 	)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
-	var out []Notification
-	for rows.Next() {
-		var n Notification
-		var created, readAt int64
-		if err := rows.Scan(&n.Seq, &n.ID, &n.Service, &n.Title, &n.Body, &n.URL, &n.Icon, &n.Level, &created, &readAt); err != nil {
-			return nil, err
-		}
-		n.Created = time.Unix(created, 0)
-		n.Read = readAt != 0
-		out = append(out, n)
-	}
-	return out, rows.Err()
+	return scanNotifications(rows)
 }
 
 // Compact trims history: it deletes read notifications older than `before`, and always keeps at
