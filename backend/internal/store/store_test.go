@@ -3,6 +3,7 @@ package store
 import (
 	"fmt"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -15,6 +16,19 @@ func openTest(t *testing.T) *Store {
 	}
 	t.Cleanup(func() { _ = st.Close() })
 	return st
+}
+
+// emit is a small helper for the tests that only care that a fresh row was created.
+func emit(t *testing.T, st *Store, user, title string) Notification {
+	t.Helper()
+	n, created, err := st.Emit(Notification{User: user, Service: "test", Title: title, Level: "info"})
+	if err != nil {
+		t.Fatalf("emit %q: %v", title, err)
+	}
+	if !created {
+		t.Fatalf("emit %q: expected a new row", title)
+	}
+	return n
 }
 
 func TestEmitListAndUnread(t *testing.T) {
@@ -214,5 +228,82 @@ func TestCompactSparesUnread(t *testing.T) {
 	all, _ := st.ChangesSince("carol", 0)
 	if len(all) != 105 {
 		t.Fatalf("unread notifications must never be trimmed; expected 105, got %d", len(all))
+	}
+}
+
+// TestListReadsUnderWriteLock deterministically proves List is atomic: it acquires the same write
+// lock every mutation takes, so it cannot interleave with a writer. While the lock is held by a
+// (simulated) in-flight write, a List call must block; once released, it completes.
+func TestListReadsUnderWriteLock(t *testing.T) {
+	st := openTest(t)
+	emit(t, st, "alice", "seed")
+
+	st.mu.Lock()
+	done := make(chan struct{})
+	go func() {
+		_, _, _ = st.List("alice", 50)
+		close(done)
+	}()
+	select {
+	case <-done:
+		st.mu.Unlock()
+		t.Fatal("List returned while the write lock was held — its read is not atomic")
+	case <-time.After(50 * time.Millisecond):
+		// Correctly blocked on the lock.
+	}
+	st.mu.Unlock()
+	<-done // now it can complete
+}
+
+// TestListSnapshotUnderConcurrentWrites is the behavioural proof (run under -race): while writers
+// emit new unread rows and mark everything read, every List must return a consistent snapshot —
+// the unread count must equal the number of unread rows it returned. The whole history stays within
+// the limit, so no unread row can hide off-page; a torn read (rows and count from different points
+// in time) would break the equality.
+func TestListSnapshotUnderConcurrentWrites(t *testing.T) {
+	st := openTest(t)
+	const user = "alice"
+
+	var done atomic.Bool
+	go func() {
+		var wg sync.WaitGroup
+		for e := 0; e < 3; e++ { // emitters: 150 unread rows total, well under the 200 limit
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for i := 0; i < 50; i++ {
+					_, _, _ = st.Emit(Notification{User: user, Service: "test", Title: "n", Level: "info"})
+				}
+			}()
+		}
+		for m := 0; m < 3; m++ { // markers: flip everything to read
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for i := 0; i < 50; i++ {
+					_ = st.MarkAllRead(user)
+				}
+			}()
+		}
+		wg.Wait()
+		done.Store(true)
+	}()
+
+	checks := 0
+	for !done.Load() || checks == 0 {
+		list, unread, err := st.List(user, 200)
+		if err != nil {
+			t.Fatalf("list: %v", err)
+		}
+		got := 0
+		for _, n := range list {
+			if !n.Read {
+				got++
+			}
+		}
+		if got != unread {
+			t.Fatalf("torn read: list holds %d unread rows but count reported %d (len=%d)", got, unread, len(list))
+		}
+		checks++
 	}
 }
