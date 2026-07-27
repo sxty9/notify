@@ -380,3 +380,41 @@ func TestTruncate(t *testing.T) {
 		t.Errorf("truncate multibyte=%q, want hé", got)
 	}
 }
+
+// TestBuildNotification pins the single normalisation point shared by broadcast and internalEmit:
+// blank service defaults to "system", every user-supplied field is trimmed and length-capped, the
+// url/level are sanitised, and the caller-resolved user is stored verbatim.
+func TestBuildNotification(t *testing.T) {
+	if n := buildNotification("alice", "  ", "t", "", "", "", "", ""); n.Service != "system" {
+		t.Errorf("blank service should default to system, got %q", n.Service)
+	}
+	if n := buildNotification("alice", "  icaly  ", "t", "", "", "", "", ""); n.Service != "icaly" {
+		t.Errorf("service should be trimmed, got %q", n.Service)
+	}
+
+	long := strings.Repeat("x", 5000) // pure ASCII, so len == rune count
+	n := buildNotification("alice", long, "  "+long+"  ", long, "javascript:alert(1)", long, "WARNING", "  "+long+"  ")
+	for _, c := range []struct {
+		name      string
+		got, want int
+	}{
+		{"service", len(n.Service), maxService},
+		{"title", len(n.Title), maxTitle},
+		{"body", len(n.Body), maxBodyRunes},
+		{"icon", len(n.Icon), maxIcon},
+		{"dedupe", len(n.Dedupe), maxDedupe},
+	} {
+		if c.got != c.want {
+			t.Errorf("%s length=%d, want %d", c.name, c.got, c.want)
+		}
+	}
+	if n.URL != "" {
+		t.Errorf("javascript: URL should be dropped, got %q", n.URL)
+	}
+	if n.Level != "warning" {
+		t.Errorf("level should be case-normalised to warning, got %q", n.Level)
+	}
+	if n.User != "alice" {
+		t.Errorf("user should be stored verbatim, got %q", n.User)
+	}
+}
