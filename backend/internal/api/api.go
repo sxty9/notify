@@ -25,9 +25,7 @@ import (
 )
 
 const (
-	base    = "/api/services/notify/"
-	service = "notify"
-	version = "0.1.0"
+	base = "/api/services/notify/"
 
 	maxBody = 1 << 16 // 64 KiB: notifications are small
 
@@ -35,6 +33,8 @@ const (
 	maxBodyRunes = 2000
 	maxURL       = 1000
 	maxIcon      = 16
+	maxService   = 40
+	maxDedupe    = 200
 )
 
 var validLevels = map[string]bool{"info": true, "success": true, "warning": true, "error": true}
@@ -262,24 +262,19 @@ func (s *Server) broadcast(w http.ResponseWriter, r *http.Request, u *auth.User)
 		writeErr(w, http.StatusBadRequest, "Invalid request")
 		return
 	}
-	title := strings.TrimSpace(body.Title)
-	if title == "" {
+	if strings.TrimSpace(body.Title) == "" {
 		writeErr(w, http.StatusBadRequest, "A title is required")
 		return
 	}
+	// Normalise the payload once — every recipient gets identical sanitised fields, so only the
+	// target user changes across the fan-out (Emit takes the value by copy and stamps its own
+	// id/seq/time per recipient).
+	n := buildNotification("", "system", body.Title, body.Body, body.URL, body.Icon, body.Level, "")
 	users := s.enumUsers()
 	sent := 0
 	for _, name := range users {
-		_, created, err := s.st.Emit(store.Notification{
-			User:    name,
-			Service: "system",
-			Title:   truncate(title, maxTitle),
-			Body:    truncate(strings.TrimSpace(body.Body), maxBodyRunes),
-			URL:     sanitizeURL(body.URL),
-			Icon:    truncate(strings.TrimSpace(body.Icon), maxIcon),
-			Level:   sanitizeLevel(body.Level),
-		})
-		if err == nil && created {
+		n.User = name
+		if _, created, err := s.st.Emit(n); err == nil && created {
 			sent++
 		}
 	}
@@ -324,20 +319,7 @@ func (s *Server) internalEmit(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusUnprocessableEntity, "Unknown user")
 		return
 	}
-	svc := strings.TrimSpace(body.Service)
-	if svc == "" {
-		svc = "system"
-	}
-	n, created, err := s.st.Emit(store.Notification{
-		User:    user,
-		Service: truncate(svc, 40),
-		Title:   truncate(title, maxTitle),
-		Body:    truncate(strings.TrimSpace(body.Body), maxBodyRunes),
-		URL:     sanitizeURL(body.URL),
-		Icon:    truncate(strings.TrimSpace(body.Icon), maxIcon),
-		Level:   sanitizeLevel(body.Level),
-		Dedupe:  truncate(strings.TrimSpace(body.Dedupe), 200),
-	})
+	n, created, err := s.st.Emit(buildNotification(user, body.Service, body.Title, body.Body, body.URL, body.Icon, body.Level, body.Dedupe))
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, "Could not store notification")
 		return
@@ -367,6 +349,28 @@ func (s *Server) enumUsers() []string {
 }
 
 // --- helpers ---
+
+// buildNotification is the single normalisation point for an inbound notification: every
+// user-supplied field is trimmed, length-capped and (url/level) scheme-checked here, so the admin
+// broadcast and the machine-to-machine emit apply identical limits instead of each duplicating
+// them. An empty service falls back to "system". The caller supplies an already-resolved user
+// (a real account for emit, an enumerated name for broadcast), which is stored verbatim.
+func buildNotification(user, service, title, body, url, icon, level, dedupe string) store.Notification {
+	service = truncate(strings.TrimSpace(service), maxService)
+	if service == "" {
+		service = "system"
+	}
+	return store.Notification{
+		User:    user,
+		Service: service,
+		Title:   truncate(strings.TrimSpace(title), maxTitle),
+		Body:    truncate(strings.TrimSpace(body), maxBodyRunes),
+		URL:     sanitizeURL(url),
+		Icon:    truncate(strings.TrimSpace(icon), maxIcon),
+		Level:   sanitizeLevel(level),
+		Dedupe:  truncate(strings.TrimSpace(dedupe), maxDedupe),
+	}
+}
 
 // sanitizeURL permits only a root-relative in-app path or an http(s) URL, so a notification link
 // can never carry a javascript:/data: scheme into the shell's window.open.
