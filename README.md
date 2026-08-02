@@ -84,18 +84,24 @@ Content-Type: application/json
   "dedupe": "icaly:reminder:evt-123" }
 ```
 
-`dedupe` is an optional idempotency key: a second emit with the same `(user, dedupe)` is a no-op,
-so an overlapping reminder tick fires exactly once. `level` is one of `info` · `success` ·
-`warning` · `error`. `url` must be a root-relative in-app path or an `http(s)` URL. The secret is
-group-readable by the `holistic` group, so any service daemon can post. See
-`sxty9/hosuto` (`internal/notify/`) for a worked client.
+`dedupe` is an optional idempotency key: a second emit with the same `(user, dedupe)` does **not**
+add a row — it updates the existing notification **in place**, bumping an occurrence `count` and
+`lastAt` (last-seen) and refreshing the wording, while keeping the same `id`/position, the original
+`created` (first-seen) time and the read state, and is **delivered (streamed) only once, on first
+sight**. So a fault that recurs every few seconds reaches the user once and afterwards only updates;
+a recurrence of a notification the user already read does **not** make it unread again. `level` is
+one of `info` · `success` · `warning` · `error`. `url` must be a root-relative in-app path or an
+`http(s)` URL. The secret is group-readable by the `holistic` group, so any service daemon can post.
+See `sxty9/hosuto` (`internal/notify/`) for a worked client.
 
 ## Storage
 
 A single embedded pure-Go SQLite index at `/var/lib/notify/index/notify.db` (WAL): one
 `notifications` table keyed by a monotonic `seq` per user — the same spine that drives the SSE
-stream id and the unread badge. Read notifications older than 30 days are compacted daily, always
-keeping at least the most recent 100 per user. No history lives in the push hub.
+stream id and the unread badge. Each row also carries `count` and `last_at`, so a deduped recurrence
+collapses onto its row (see above) instead of adding another. Read notifications older than 30 days
+are compacted daily, always keeping at least the most recent 100 per user. No history lives in the
+push hub.
 
 ## Integration (env)
 

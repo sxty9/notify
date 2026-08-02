@@ -1,11 +1,16 @@
 package store
 
 import (
+	"database/sql"
 	"fmt"
+	"os"
+	"path/filepath"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	_ "modernc.org/sqlite"
 )
 
 func openTest(t *testing.T) *Store {
@@ -83,6 +88,154 @@ func TestEmitDedupeAndOnChange(t *testing.T) {
 	defer mu.Unlock()
 	if len(seen) != 2 {
 		t.Fatalf("expected exactly 2 fan-outs (alice once, bob once), got %d: %v", len(seen), seen)
+	}
+}
+
+// TestEmitDedupeUpdatesInPlace is the surface proof of "one disturbance, one delivery, afterwards
+// only updated": a recurrence of the same (user, dedupe) does NOT add a second row and is NOT
+// delivered again — it bumps the occurrence count and last-seen time, refreshes the wording, and
+// keeps the identity (seq, id) and the first-seen time.
+func TestEmitDedupeUpdatesInPlace(t *testing.T) {
+	st := openTest(t)
+	var fanouts int64
+	st.OnChange(func(Notification) { atomic.AddInt64(&fanouts, 1) })
+
+	first, created, err := st.Emit(Notification{User: "alice", Service: "devlab", Title: "Delivery blocked", Body: "root wrapper stale", Level: "warning", Dedupe: "notice-1"})
+	if err != nil || !created {
+		t.Fatalf("first emit: created=%v err=%v", created, err)
+	}
+	if first.Count != 1 {
+		t.Fatalf("first occurrence should carry count=1, got %d", first.Count)
+	}
+	if !first.LastAt.Equal(first.Created) {
+		t.Fatalf("a one-off's LastAt should equal Created, got last=%v created=%v", first.LastAt, first.Created)
+	}
+
+	// The SAME disturbance again: updated in place, not delivered anew.
+	again, created2, err := st.Emit(Notification{User: "alice", Service: "devlab", Title: "Delivery blocked (again)", Body: "still stale", Level: "warning", Dedupe: "notice-1"})
+	if err != nil {
+		t.Fatalf("recurrence emit: %v", err)
+	}
+	if created2 {
+		t.Fatalf("a recurrence must not create a second row (created=false)")
+	}
+	if again.Seq != first.Seq || again.ID != first.ID {
+		t.Fatalf("recurrence must keep identity: got seq=%d id=%q, want seq=%d id=%q", again.Seq, again.ID, first.Seq, first.ID)
+	}
+	if again.Count != 2 {
+		t.Fatalf("recurrence should bump count to 2, got %d", again.Count)
+	}
+	if again.Created.Unix() != first.Created.Unix() {
+		t.Fatalf("first-seen time must be preserved across a recurrence: got %v, want %v", again.Created, first.Created)
+	}
+	if again.LastAt.Unix() < first.LastAt.Unix() {
+		t.Fatalf("last-seen time must not go backwards on a recurrence")
+	}
+
+	// Exactly one delivery for the whole sequence — the recurrence stayed silent.
+	if got := atomic.LoadInt64(&fanouts); got != 1 {
+		t.Fatalf("expected exactly one delivery across a disturbance and its recurrence, got %d", got)
+	}
+
+	// The list holds a single row carrying the bumped count and the refreshed wording, and the
+	// recurrence did not multiply the unread count.
+	list, unread, err := st.List("alice", 0)
+	if err != nil {
+		t.Fatalf("list: %v", err)
+	}
+	if len(list) != 1 {
+		t.Fatalf("a recurrence must not add a row; got %d rows", len(list))
+	}
+	if list[0].Count != 2 || list[0].Title != "Delivery blocked (again)" {
+		t.Fatalf("row should carry count=2 and refreshed title, got count=%d title=%q", list[0].Count, list[0].Title)
+	}
+	if unread != 1 {
+		t.Fatalf("a recurrence must not multiply the unread count, got %d", unread)
+	}
+}
+
+// TestEmitDedupeRecurrenceKeepsReadState is the proof of "read means no longer attention-demanding":
+// a disturbance the user already read, recurring, must NOT return to the unread set. It still updates
+// (the count climbs) but stays read.
+func TestEmitDedupeRecurrenceKeepsReadState(t *testing.T) {
+	st := openTest(t)
+	first, _, err := st.Emit(Notification{User: "alice", Service: "devlab", Title: "Delivery blocked", Level: "warning", Dedupe: "notice-2"})
+	if err != nil {
+		t.Fatalf("emit: %v", err)
+	}
+	if err := st.MarkRead("alice", []string{first.ID}); err != nil {
+		t.Fatalf("markread: %v", err)
+	}
+	if _, unread, _ := st.List("alice", 0); unread != 0 {
+		t.Fatalf("precondition: the notice should be read (unread=0), got %d", unread)
+	}
+
+	again, created, err := st.Emit(Notification{User: "alice", Service: "devlab", Title: "Delivery blocked", Level: "warning", Dedupe: "notice-2"})
+	if err != nil {
+		t.Fatalf("recurrence emit: %v", err)
+	}
+	if created {
+		t.Fatalf("recurrence must not create a new row")
+	}
+	if !again.Read {
+		t.Fatalf("recurrence must preserve the read state")
+	}
+	if again.Count != 2 {
+		t.Fatalf("recurrence should still bump count to 2, got %d", again.Count)
+	}
+	if _, unread, _ := st.List("alice", 0); unread != 0 {
+		t.Fatalf("a recurrence of a read notice must keep unread at 0, got %d", unread)
+	}
+}
+
+// TestOpenMigratesLegacyIndex simulates an index created BEFORE recurrence tracking (no count/last_at
+// columns): Open must add the columns, and a legacy row must read back as count=1 with LastAt falling
+// back to Created. Opening twice proves the additive ALTERs are idempotent (a restart re-runs them).
+func TestOpenMigratesLegacyIndex(t *testing.T) {
+	root := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(root, "index"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	dbPath := filepath.Join(root, "index", "notify.db") + "?_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)"
+
+	db, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	db.SetMaxOpenConns(1)
+	// The pre-migration shape: no count, no last_at.
+	legacy := `CREATE TABLE notifications(
+	  seq INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT NOT NULL, user TEXT NOT NULL, service TEXT NOT NULL,
+	  title TEXT NOT NULL, body TEXT NOT NULL DEFAULT '', url TEXT NOT NULL DEFAULT '', icon TEXT NOT NULL DEFAULT '',
+	  level TEXT NOT NULL DEFAULT 'info', dedupe TEXT NOT NULL DEFAULT '', created INTEGER NOT NULL, read_at INTEGER NOT NULL DEFAULT 0);`
+	if _, err := db.Exec(legacy); err != nil {
+		t.Fatal(err)
+	}
+	created := time.Now().Add(-time.Hour).Unix()
+	if _, err := db.Exec(`INSERT INTO notifications(id,user,service,title,created) VALUES('leg1','alice','devlab','old row',?)`, created); err != nil {
+		t.Fatal(err)
+	}
+	_ = db.Close()
+
+	for i := 0; i < 2; i++ { // idempotency: a restart re-runs Open against the already-migrated index
+		st, err := Open(root)
+		if err != nil {
+			t.Fatalf("open #%d: %v", i, err)
+		}
+		list, _, err := st.List("alice", 0)
+		if err != nil {
+			t.Fatalf("list: %v", err)
+		}
+		if len(list) != 1 {
+			t.Fatalf("want 1 legacy row, got %d", len(list))
+		}
+		if list[0].Count != 1 {
+			t.Fatalf("legacy row should read count=1, got %d", list[0].Count)
+		}
+		if list[0].LastAt.Unix() != created {
+			t.Fatalf("legacy LastAt should fall back to Created (%d), got %d", created, list[0].LastAt.Unix())
+		}
+		_ = st.Close()
 	}
 }
 

@@ -12,6 +12,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 
@@ -24,19 +25,27 @@ var ErrNotFound = errors.New("not found")
 // Notification is one entry as it is stored, emitted over SSE and returned to the shell. Seq is
 // the monotonic id; User routes it (never serialised — a client only ever sees its own).
 type Notification struct {
-	Seq     int64     `json:"seq"`
-	ID      string    `json:"id"`
-	User    string    `json:"-"`
-	Service string    `json:"service"`
-	Title   string    `json:"title"`
-	Body    string    `json:"body,omitempty"`
-	URL     string    `json:"url,omitempty"`
-	Icon    string    `json:"icon,omitempty"`
-	Level   string    `json:"level"`
+	Seq     int64  `json:"seq"`
+	ID      string `json:"id"`
+	User    string `json:"-"`
+	Service string `json:"service"`
+	Title   string `json:"title"`
+	Body    string `json:"body,omitempty"`
+	URL     string `json:"url,omitempty"`
+	Icon    string `json:"icon,omitempty"`
+	Level   string `json:"level"`
+	// Created is the FIRST time this notification was seen; it never moves once set.
 	Created time.Time `json:"created"`
-	Read    bool      `json:"read"`
-	// Dedupe is an optional idempotency key (never serialised to the client): a second Emit with
-	// the same (user, Dedupe) is a no-op, so an overlapping reminder tick fires exactly once.
+	// LastAt is the MOST RECENT time the same (user, Dedupe) disturbance arrived — equal to Created
+	// for a one-off. Count is how often it has arrived: a recurrence updates this one row in place
+	// rather than adding another, so the surface can show "still happening" without a flood of rows.
+	LastAt time.Time `json:"lastAt"`
+	Count  int64     `json:"count"`
+	Read   bool      `json:"read"`
+	// Dedupe is an optional idempotency key (never serialised to the client). A second Emit with the
+	// same (user, Dedupe) does NOT add a row: it updates the existing one in place — bumping Count and
+	// LastAt and refreshing the presentation — and is delivered (fanned out) only ONCE, on first sight.
+	// So a fault recurring every few seconds reaches the user once and afterwards only updates.
 	Dedupe string `json:"-"`
 }
 
@@ -53,10 +62,20 @@ CREATE TABLE IF NOT EXISTS notifications(
   level    TEXT NOT NULL DEFAULT 'info',
   dedupe   TEXT NOT NULL DEFAULT '',
   created  INTEGER NOT NULL,
-  read_at  INTEGER NOT NULL DEFAULT 0
+  read_at  INTEGER NOT NULL DEFAULT 0,
+  count    INTEGER NOT NULL DEFAULT 1,
+  last_at  INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS notif_user ON notifications(user, seq);
 `
+
+// migrations are additive, idempotent ALTERs that bring an index created before recurrence tracking
+// (count/last_at) up to the current shape. SQLite's ADD COLUMN has no IF NOT EXISTS, so re-running
+// against an already-migrated index raises a "duplicate column" error, which is expected and ignored.
+var migrations = []string{
+	`ALTER TABLE notifications ADD COLUMN count INTEGER NOT NULL DEFAULT 1`,
+	`ALTER TABLE notifications ADD COLUMN last_at INTEGER NOT NULL DEFAULT 0`,
+}
 
 // Store owns the SQLite database and the change observers.
 type Store struct {
@@ -103,6 +122,12 @@ func Open(root string) (*Store, error) {
 		_ = db.Close()
 		return nil, err
 	}
+	for _, stmt := range migrations {
+		if _, err := db.Exec(stmt); err != nil && !strings.Contains(err.Error(), "duplicate column") {
+			_ = db.Close()
+			return nil, err
+		}
+	}
 	return &Store{db: db}, nil
 }
 
@@ -115,23 +140,41 @@ func randID() string {
 	return hex.EncodeToString(b[:])
 }
 
-// Emit stores a new notification and fans it out to live subscribers. When dedupe is non-empty
-// and a notification with the same (user, dedupe) already exists, no new row is created: the
-// existing one is returned with created=false and nothing is pushed (idempotent — a reminder
-// scheduler that overlaps a tick fires each occurrence exactly once).
+// Emit stores a new notification and fans it out to live subscribers. When dedupe is non-empty and
+// a notification with the same (user, dedupe) already exists, no new row is created: the existing
+// one is UPDATED IN PLACE (its occurrence count and last-seen time bumped, its wording refreshed)
+// and returned with created=false, and nothing is pushed — so a disturbance that recurs is delivered
+// exactly once and afterwards only quietly updated, never re-alerting a notice the user already read.
 func (s *Store) Emit(n Notification) (Notification, bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
 	if n.Dedupe != "" {
-		var seq int64
+		var seq, created, readAt, count int64
 		var id string
-		switch err := s.db.QueryRow(`SELECT seq,id FROM notifications WHERE user=? AND dedupe=? LIMIT 1`, n.User, n.Dedupe).Scan(&seq, &id); err {
+		switch err := s.db.QueryRow(`SELECT seq,id,created,read_at,count FROM notifications WHERE user=? AND dedupe=? LIMIT 1`, n.User, n.Dedupe).Scan(&seq, &id, &created, &readAt, &count); err {
 		case nil:
-			// Return the stored row's identity (seq+id), not just its seq — a deduped emit must
-			// report the same (seq, id) as the original, never an empty id.
+			// A recurrence of the same disturbance updates the existing row IN PLACE instead of adding a
+			// second one: it bumps the occurrence count and last-seen time and refreshes the wording, but
+			// KEEPS the identity (seq, id), the first-seen time and the read state, and does NOT fan out
+			// again — the disturbance was already delivered once, and a notice the user already read must
+			// not become attention-demanding anew. Reported with created=false and the original identity.
+			now := time.Now()
+			if _, err := s.db.Exec(
+				`UPDATE notifications SET count=count+1,last_at=?,title=?,body=?,url=?,icon=?,level=? WHERE seq=?`,
+				now.Unix(), n.Title, n.Body, n.URL, n.Icon, n.Level, seq,
+			); err != nil {
+				return Notification{}, false, err
+			}
+			if count < 1 {
+				count = 1
+			}
 			n.Seq = seq
 			n.ID = id
+			n.Created = time.Unix(created, 0)
+			n.LastAt = now
+			n.Count = count + 1
+			n.Read = readAt != 0
 			return n, false, nil
 		case sql.ErrNoRows:
 			// fall through to insert
@@ -144,9 +187,14 @@ func (s *Store) Emit(n Notification) (Notification, bool, error) {
 	if n.Created.IsZero() {
 		n.Created = time.Now()
 	}
+	// A one-off's last-seen time is its first-seen time, and it has been seen once.
+	if n.LastAt.IsZero() {
+		n.LastAt = n.Created
+	}
+	n.Count = 1
 	res, err := s.db.Exec(
-		`INSERT INTO notifications(id,user,service,title,body,url,icon,level,dedupe,created,read_at) VALUES(?,?,?,?,?,?,?,?,?,?,0)`,
-		n.ID, n.User, n.Service, n.Title, n.Body, n.URL, n.Icon, n.Level, n.Dedupe, n.Created.Unix(),
+		`INSERT INTO notifications(id,user,service,title,body,url,icon,level,dedupe,created,read_at,count,last_at) VALUES(?,?,?,?,?,?,?,?,?,?,0,1,?)`,
+		n.ID, n.User, n.Service, n.Title, n.Body, n.URL, n.Icon, n.Level, n.Dedupe, n.Created.Unix(), n.LastAt.Unix(),
 	)
 	if err != nil {
 		return Notification{}, false, err
@@ -160,7 +208,7 @@ func (s *Store) Emit(n Notification) (Notification, bool, error) {
 
 // listColumns is the standard projection for a Notification row, shared by every list query so
 // the scan order in scanNotifications stays in lock-step with the SELECT.
-const listColumns = `seq,id,service,title,body,url,icon,level,created,read_at`
+const listColumns = `seq,id,service,title,body,url,icon,level,created,read_at,count,last_at`
 
 // scanNotifications reads a full result set of listColumns into Notifications and closes rows.
 func scanNotifications(rows *sql.Rows) ([]Notification, error) {
@@ -168,12 +216,20 @@ func scanNotifications(rows *sql.Rows) ([]Notification, error) {
 	var out []Notification
 	for rows.Next() {
 		var n Notification
-		var created, readAt int64
-		if err := rows.Scan(&n.Seq, &n.ID, &n.Service, &n.Title, &n.Body, &n.URL, &n.Icon, &n.Level, &created, &readAt); err != nil {
+		var created, readAt, count, lastAt int64
+		if err := rows.Scan(&n.Seq, &n.ID, &n.Service, &n.Title, &n.Body, &n.URL, &n.Icon, &n.Level, &created, &readAt, &count, &lastAt); err != nil {
 			return nil, err
 		}
 		n.Created = time.Unix(created, 0)
 		n.Read = readAt != 0
+		if count < 1 {
+			count = 1
+		}
+		n.Count = count
+		if lastAt == 0 {
+			lastAt = created // legacy rows migrated in: the only occurrence is the first one
+		}
+		n.LastAt = time.Unix(lastAt, 0)
 		out = append(out, n)
 	}
 	return out, rows.Err()
